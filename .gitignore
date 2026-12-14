@@ -217,12 +217,41 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-#local database
-data/
+# Local vault databases
 *.db
+*.sqlite
+*.sqlite3
 *.db-journal
 *.db-wal
-*db-shm
+*.db-shm
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+
+# Local application data
+data/
+vaults/
+backups/
+
+# Temporary test databases
+test_vault.db
+test_*.db
+
+# Secret and configuration files
+.env
+.env.*
+!.env.example
+
+# Python environments
+.venv/
+venv/
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.bak
 
 #Python cache
 __pycache__/
