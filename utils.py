@@ -11,8 +11,10 @@ import sqlite3
 import threading
 import pyperclip
 import getpass
-import sys
 import msvcrt
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
 from famous_password import common_passwords as cp
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
@@ -263,10 +265,11 @@ def input_password():
 
 
 #Database
-def create_database(db_path, master_password)
+def create_database(db_path):
     """
-    Create a local encrypted password database.
+    Create a new SQLite database with the required tables.
     """
+
     db_path = Path(db_path)
 
     if db_path.exists():
@@ -274,11 +277,10 @@ def create_database(db_path, master_password)
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    database_salt = salt()
-    key = encryption_key(master_password, database_salt)
+    connection = None
 
-    connection = sqlite3.connect(db_path)
     try:
+        connection = sqlite3.connect(db_path)
         cursor = connection.cursor()
 
         cursor.execute("""
@@ -289,47 +291,296 @@ def create_database(db_path, master_password)
                 username BLOB NOT NULL,
                 password BLOB NOT NULL,
                 created_at BLOB NOT NULL,
-                updated_at BLOB NOT NULL,
+                updated_at BLOB NOT NULL
             )
         """)
+
         cursor.execute("""
-            CREATED TABLE metadata (
+            CREATE TABLE metadata (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 salt BLOB NOT NULL,
                 verifier BLOB NOT NULL,
                 schema_version INTEGER NOT NULL
             )
         """)
-        verifier = password_encryption(
-            key,
-            "JAMASP_VAULT_VERIFICATION"
-        )
-
-        cursor.execute("""
-            INSERT INTO metadata (
-                id,
-                salt,
-                verifier,
-                schema_version
-            )
-            VALUES (?,?,?,?)
-        """, (1, database_salt, verifier, 1))
 
         connection.commit()
+
+    except Exception:
+        if connection is not None:
+            connection.rollback()
+
+        db_path.unlink(missing_ok=True)
+        raise
+
+    finally:
+        if connection is not None:
+            connection.close()
+
+    # Set database file permissions
+    try:
+        if os.name == "nt":
+            username = subprocess.run(
+                ["whoami"],
+                capture_output=True,
+                text=True,
+                check=True
+            ).stdout.strip()
+
+            subprocess.run(
+                [
+                    "icacls",
+                    str(db_path),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"{username}:(F)"
+                ],
+                capture_output=True,
+                text=True,
+                check=True
+            )
+
+        elif os.name == "posix":
+            db_path.chmod(0o600)
+
+    except Exception:
+        db_path.unlink(missing_ok=True)
+        raise
+
+    return db_path
+
+
+def add_password(
+    db_path,
+    key,
+    service_name,
+    domain,
+    username,
+    password
+):
+    """
+    Encrypt and insert a new password record.
+    """
+
+    cipher = Fernet(key)
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    encrypted_data = (
+        cipher.encrypt(service_name.encode("utf-8")),
+        cipher.encrypt(domain.encode("utf-8")),
+        cipher.encrypt(username.encode("utf-8")),
+        cipher.encrypt(password.encode("utf-8")),
+        cipher.encrypt(now.encode("utf-8")),
+        cipher.encrypt(now.encode("utf-8"))
+    )
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            INSERT INTO passwords (
+                service_name,
+                domain,
+                username,
+                password,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, encrypted_data)
+
+        record_id = cursor.lastrowid
+
+        connection.commit()
+
+        return record_id
 
     except Exception:
         connection.rollback()
         raise
 
-    finnaly:
+    finally:
         connection.close()
 
-    try:
-        db_path.chmod(0o600)
-    except OSError: 
-        pass
 
-    return key
+def edit_password(
+    db_path,
+    key,
+    record_id,
+    service_name=None,
+    domain=None,
+    username=None,
+    password=None
+):
+    """
+    Edit an existing password record.
+    Only provided fields will be updated.
+    """
+
+    cipher = Fernet(key)
+
+    fields = {
+        "service_name": service_name,
+        "domain": domain,
+        "username": username,
+        "password": password
+    }
+
+    updates = {}
+
+    for field, value in fields.items():
+        if value is not None:
+            if not isinstance(value, str):
+                raise TypeError(f"{field} must be a string.")
+
+            updates[field] = cipher.encrypt(
+                value.encode("utf-8")
+            )
+
+    if not updates:
+        raise ValueError("No fields provided for update.")
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    updates["updated_at"] = cipher.encrypt(
+        now.encode("utf-8")
+    )
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute(
+            "SELECT id FROM passwords WHERE id = ?",
+            (record_id,)
+        )
+
+        if cursor.fetchone() is None:
+            raise KeyError(f"Record {record_id} does not exist.")
+
+        set_clause = ", ".join(
+            f"{field} = ?" for field in updates
+        )
+
+        values = list(updates.values())
+        values.append(record_id)
+
+        cursor.execute(
+            f"""
+            UPDATE passwords
+            SET {set_clause}
+            WHERE id = ?
+            """,
+            values
+        )
+
+        connection.commit()
+
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def delete_password(db_path, record_id):
+    """
+    Delete a password record using its ID.
+    """
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute(
+            "DELETE FROM passwords WHERE id = ?",
+            (record_id,)
+        )
+
+        deleted = cursor.rowcount > 0
+
+        connection.commit()
+
+        return deleted
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+
+def search_passwords(db_path, key, query):
+    """
+    Search decrypted records by service name, domain or username.
+    """
+
+    if not isinstance(query, str):
+        raise TypeError("Search query must be a string.")
+
+    if not query.strip():
+        return []
+
+    cipher = Fernet(key)
+
+    connection = sqlite3.connect(db_path)
+
+    try:
+        cursor = connection.cursor()
+
+        cursor.execute("""
+            SELECT
+                id,
+                service_name,
+                domain,
+                username,
+                password,
+                created_at,
+                updated_at
+            FROM passwords
+        """)
+
+        rows = cursor.fetchall()
+
+    finally:
+        connection.close()
+
+    results = []
+    query = query.casefold()
+
+    for row in rows:
+        record = {
+            "id": row[0],
+            "service_name": cipher.decrypt(row[1]).decode("utf-8"),
+            "domain": cipher.decrypt(row[2]).decode("utf-8"),
+            "username": cipher.decrypt(row[3]).decode("utf-8"),
+            "password": cipher.decrypt(row[4]).decode("utf-8"),
+            "created_at": cipher.decrypt(row[5]).decode("utf-8"),
+            "updated_at": cipher.decrypt(row[6]).decode("utf-8")
+        }
+
+        searchable_fields = (
+            record["service_name"],
+            record["domain"],
+            record["username"]
+        )
+
+        if any(
+            query in field.casefold()
+            for field in searchable_fields
+        ):
+            results.append(record)
+
+    return results
         
 
 
